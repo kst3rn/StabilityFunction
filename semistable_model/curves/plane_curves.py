@@ -1,3 +1,15 @@
+r"""
+Projective plane curves
+=======================
+
+The class :class:`ProjectivePlaneCurve` represents a curve in
+`\mathbf{P}^2` defined by a homogeneous polynomial in three variables
+over a field. The curve may be reducible or nonreduced.
+
+Methods are provided to compute irreducible components, singular points
+and tangent cones, and to test stability and semistability in the sense
+of geometric invariant theory (GIT).
+"""
 
 # ****************************************************************************
 #       Copyright (C) 2025 Kletus Stern <sternwork@gmx.de>
