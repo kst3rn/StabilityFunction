@@ -41,6 +41,8 @@ Thumbs.db
 *.fls
 *.fdb_latexmk
 
+AGENTS.md
+
 # Keep these (Implicitly tracked)
 # !*.tex
 # !*.pdf
