@@ -663,10 +663,83 @@ class ProjectivePlaneCurve:
     return None
 
 
-  def instability(self):
+  def _hasse_derivatives(self, order):
+    r"""
+    Yield all nonzero Hasse derivatives of positive total order at
+    most ``order``, including mixed derivatives.
+
+    The coefficient of `T^\alpha` in `F(X+T)` is obtained by multiplying
+    each monomial by the product of the three integer binomial
+    coefficients and subtracting `\alpha` from its exponent vector.
+    No factorial is divided out in the base field.
+
+    EXAMPLES::
+
+      sage: from semistable_model.curves.plane_curves import ProjectivePlaneCurve
+      sage: R.<x,y,z> = GF(2)[]
+      sage: X = ProjectivePlaneCurve(x^2*z^4 + y^5*z + x^6)
+      sage: [g(0,0,1) for g in X._hasse_derivatives(2) if g(0,0,1)]
+      [1]
+      sage: X.instability() is not None
+      True
+      sage: X._filtered_singular_points
+      [(1 : 0 : 1)]
+      sage: X.instability(use_hasse=False) is not None
+      True
+      sage: len(X._reduced_singular_points)
+      2
+    """
+    from math import comb
+    terms = self.defining_polynomial().dict()
+    for n in range(1, order + 1):
+      for i in range(n + 1):
+        for j in range(n - i + 1):
+          k = n - i - j
+          derivative = self.polynomial_ring({
+            (a-i, b-j, c-k): value * comb(a, i) * comb(b, j) * comb(c, k)
+            for (a, b, c), value in terms.items() if a >= i and b >= j and c >= k
+          })
+          if derivative:
+            yield derivative
+
+
+  @cached_property
+  def _filtered_singular_points(self):
+    r"""
+    Filter the reduced singular locus before enumerating rational points.
+
+    At a point of the reduced curve the constant Taylor coefficient
+    vanishes. Multiplicity greater than `r=\lfloor d/3\rfloor` is then
+    equivalent to vanishing of the Hasse derivatives through order `r`
+    of the *original* equation, including component multiplicities.
+    Indeed, on a chart with nonzero coordinate the homogeneous equation
+    differs from the affine one by a unit, so their local orders agree.
+    This criterion works in every characteristic.
+
+    Cache the resulting list separately so an unfiltered search still
+    sees every reduced singular point. If the backend lacks a required
+    operation, the ordinary search checks multiplicities point by point.
+    """
+    reduced = self.reduced_subscheme().defining_polynomial()
+    try:
+      equations = [reduced, *reduced.gradient(),
+                   *self._hasse_derivatives(int(self.degree()) // 3)]
+      return self.projective_plane.subscheme(equations).rational_points()
+    except (NotImplementedError, AttributeError, TypeError, ImportError):
+      return self._reduced_singular_points
+
+
+  def instability(self, *, use_hasse=True):
     r"""
     Return an instability of `self` or `None` if `self` is
     semistable.
+
+    Set ``use_hasse=False`` to search all rational singular points of
+    the reduced curve. By default, in degree at least six we first
+    impose the Hasse derivative equations when supported. Below degree
+    six every reduced singular point already has multiplicity greater
+    than `d/3`. Both paths retain the complete factorization of the
+    defining polynomial and the same strict multiplicity tests.
 
     EXAMPLES::
       sage: R.<x0,x1,x2> = QQ[]
@@ -696,7 +769,9 @@ class ProjectivePlaneCurve:
       if Y.degree() == 1 and m > self.degree() / 3:
         return ProjectiveFlag(self.base_ring(), None, Y)
 
-    for P in self._reduced_singular_points:
+    candidates = (self._filtered_singular_points if use_hasse and self.degree() >= 6
+                  else self._reduced_singular_points)
+    for P in candidates:
       m, cone, back = self._local_initial_form(P)
       if 3*m > 2*self.degree():
         return ProjectiveFlag(self.base_ring(), P, None)
