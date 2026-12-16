@@ -603,6 +603,66 @@ class ProjectivePlaneCurve:
     return None
 
 
+  def _local_initial_form(self, P):
+    r"""
+    Return the multiplicity, binary initial form and substitution back
+    into projective coordinates at the rational point `P`.
+
+    On the chart `x_j=1`, translate the two remaining coordinates to
+    put `P` at the origin. The order of vanishing is the least degree
+    with a nonzero homogeneous part, and that part defines the tangent
+    cone. Substituting `x_i-P_i x_j` for each local variable embeds its
+    lines back in the plane (after normalizing `P_j=1`).
+
+    The expansion is shared within one visit to a point. Only the
+    candidate list and curve factorization are cached across searches,
+    so large translated polynomials are not retained on the curve.
+
+    EXAMPLES::
+
+      sage: from semistable_model.curves.plane_curves import ProjectivePlaneCurve
+      sage: R.<x,y,z> = GF(2)[]
+      sage: X = ProjectivePlaneCurve((x+y)^2*y + z^3)
+      sage: m, cone, back = X._local_initial_form([1, 1, 0])
+      sage: m, cone, cone(*back)
+      (2, x^2, x^2 + y^2)
+    """
+    R = self.polynomial_ring
+    j, point = _normalize_by_last_nonzero_entry([self.base_ring()(c) for c in P])
+    u, v = [i for i in range(3) if i != j]
+    x = R.gens()
+    args = list(x)
+    args[j] = R.one()
+    args[u], args[v] = x[u] + point[u], x[v] + point[v]
+    parts = self.defining_polynomial()(*args).homogeneous_components()
+    m = min(parts)
+    args[j] = x[j]
+    args[u], args[v] = x[u] - point[u]*x[j], x[v] - point[v]*x[j]
+    return m, parts[m], args
+
+
+  def _dominant_tangent(self, cone, back):
+    r"""
+    Return the embedded tangent of multiplicity strictly greater than
+    half the cone degree, or `None`. A squarefree block of exponent
+    `e` and degree `r` contributes `er` to the degree. Thus a qualifying
+    block must itself be linear and there can be at most one.
+    """
+    if self.base_ring() == QQ or self.base_ring().is_finite():
+      try:
+        from sage.libs.singular.function_factory import singular_function
+        factors, powers = singular_function('sqrfree')(cone)
+        blocks = zip(factors, powers)
+      except (ImportError, NotImplementedError, TypeError):
+        blocks = cone.factor()
+    else:
+      blocks = cone.factor()
+    for factor, exponent in blocks:
+      if factor.degree() == 1 and 2*exponent > cone.degree():
+        return factor(*back)
+    return None
+
+
   def instability(self):
     r"""
     Return an instability of `self` or `None` if `self` is
@@ -636,20 +696,16 @@ class ProjectivePlaneCurve:
       if Y.degree() == 1 and m > self.degree() / 3:
         return ProjectiveFlag(self.base_ring(), None, Y)
 
-    # Search for a point of multiplicity > 2d/3 or a point
-    # of multiplicity d/3 < m <= 2d/3 and a line in the
-    # tangent cone of multiplicity >= m/2.
-    X_red_sing = self._reduced_singular_points
-    for P in X_red_sing:
-      m = self.multiplicity(P)
-      if m > 2 * self.degree() / 3:
+    for P in self._reduced_singular_points:
+      m, cone, back = self._local_initial_form(P)
+      if 3*m > 2*self.degree():
         return ProjectiveFlag(self.base_ring(), P, None)
-      elif m > self.degree() / 3:
-        for L, L_mult in PPC_TangentCone(self, P).embedded_lines():
-          if L_mult > m / 2:
-            P_on_L_flag = ProjectiveFlag(self.base_ring(), P, L)
-            if P_on_L_flag.is_unstable(self):
-              return P_on_L_flag
+      if 3*m > self.degree():
+        L = self._dominant_tangent(cone, back)
+        if L is not None:
+          flag = ProjectiveFlag(self.base_ring(), P, L)
+          if flag.is_unstable(self):
+            return flag
 
     return None
 
