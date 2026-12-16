@@ -1835,36 +1835,36 @@ class ProjectiveFlag:
     INPUT:
     - ``projective_plane_curve`` -- a projective plane curve.
 
-    MATHEMATICAL INTERPRETATION:
-    First, let
-      K = self.base_ring,
-      T = self.flag_transformation(),
-      F = self.proj_plane_curve.defining_polynomial().
-    Furthermore, let
-      (x0, x1, x2) = self.proj_plane_curve.standard_basis()
-    and
-      G = F((x0,x1,x2)*T),
-    i.e.
-      G = _apply_matrix(T, F).
-    For a multi index set I subset NN^3 we can write
-      G = sum_{i in I} a_i x0^i0 * x1^i1 * x2^i2
-    with a_i != 0 for all i in I. Note that with respect to the new
-    basis (x0,x1,x2)*T the flag (self.point, self.line) is given by
-    (e_j, x_i). Thus, it yields an instability, if there exists a
-    balanced weight vector
-      (w0, w1, w2) in QQ^3, i.e. w0 + w1 + w2 = 0,
-    such that
-      i0*w0 + i1*w1 + i2*w2 > 0
-    for all i in I. 
-    REMARK. Any nonzero multiple of a balanced weight vector is again
-    a balanced weight vector. Thus, it suffices to consider
-      (w0, w1, w2) in QQ^3
-    wtih
-      -1 <= w0, w1, w2 <= 1.
-    Thus, we only have to maximize the function
-      min(i0*w0 + i1*w1 + i2*w2 : i in I)
-    under the constraints -1 <= w0, w1, w2 <= 1 and to check whether
-    the maximum is > 0 or not.
+    ALGORITHM:
+
+    Let `G = F((x_0,x_1,x_2)T)` for the defining polynomial `F` and
+    `T` returned by :meth:`base_change_matrix`. We seek balanced rational
+    weights `(u,v,-u-v)` giving every monomial of `G` strictly positive
+    weight. For exponents `(i,j,k)` the inequality is
+    `(i-k)u + (j-k)v > 0`. Positive rescaling preserves all inequalities,
+    so bounds on the weights, such as `[-1,1]`, do not affect feasibility.
+
+    Write `(A,B)` for the first coefficient pair. If it vanishes, strict
+    positivity is impossible. Otherwise every feasible vector can be
+    rescaled to satisfy `Au+Bv=A^2+B^2`. This line is parametrized by
+    `(u,v)=(A,B)+t(-B,A)`. Each remaining inequality becomes `c+st>0`,
+    giving an open lower or upper bound on `t` when `s` is nonzero.
+    A nonempty open interval always contains a rational number. We compare
+    bounds by integer cross multiplication and reject coincident endpoints.
+
+    EXAMPLES::
+
+      sage: from semistable_model.curves.plane_curves import ProjectiveFlag, ProjectivePlaneCurve
+      sage: R.<x,y,z> = QQ[]
+      sage: flag = ProjectiveFlag(QQ, [0,0,1], x)
+      sage: flag.is_unstable(ProjectivePlaneCurve(x^3 + y^2*z))
+      True
+      sage: flag.is_unstable(ProjectivePlaneCurve(x*y*z))
+      False
+      sage: flag.is_unstable(ProjectivePlaneCurve(x^2*y + y*z^2))
+      False
+      sage: flag.is_unstable(ProjectivePlaneCurve(x^3 + y^3 + z^3))
+      False
     """
 
     if not isinstance(projective_plane_curve, ProjectivePlaneCurve):
@@ -1874,27 +1874,31 @@ class ProjectiveFlag:
     F = projective_plane_curve.defining_polynomial()
     G = _apply_matrix(T, F)
 
-    MILP = MixedIntegerLinearProgram(solver='PPL')
+    support = iter(G.dict())
+    i, j, k = next(support)
+    A, B = int(i - k), int(j - k)
+    if A == B == 0:
+      return False
 
-    v = MILP.new_variable()
-    t = v['minimum']
-    w0 = v['w0']
-    w1 = v['w1']
-    w2 = v['w2']
+    # Denominator zero represents an unbounded end. Finite denominators
+    # are positive, so cross multiplication preserves the inequality.
+    lower_num, lower_den = -1, 0
+    upper_num, upper_den = 1, 0
+    for i, j, k in support:
+      a, b = int(i - k), int(j - k)
+      c, s = a*A + b*B, b*A - a*B
+      if s > 0:
+        if -c*lower_den > lower_num*s:
+          lower_num, lower_den = -c, s
+      elif s < 0:
+        if c*upper_den < upper_num*(-s):
+          upper_num, upper_den = c, -s
+      elif c <= 0:
+        return False
 
-    MILP.set_objective(t)
-    MILP.add_constraint(-1 <= w0 <= 1)
-    MILP.add_constraint(-1 <= w1 <= 1)
-    MILP.add_constraint(-1 <= w2 <= 1)
-    MILP.add_constraint(w0 + w1 + w2 == 0)
-
-    for i in G.dict():
-      MILP.add_constraint(t <= i[0] * w0 + i[1] * w1 + i[2] * w2)
-
-    MILP.solve()
-    values = MILP.get_values(v)
-
-    return values['minimum'] > 0
+      if lower_den and upper_den and lower_num*upper_den >= upper_num*lower_den:
+        return False
+    return True
 
 
   def is_semiunstable(self, projective_plane_curve):
