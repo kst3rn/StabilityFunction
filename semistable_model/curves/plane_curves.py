@@ -620,7 +620,6 @@ class ProjectivePlaneCurve:
 
     EXAMPLES::
 
-      sage: from semistable_model.curves.plane_curves import ProjectivePlaneCurve
       sage: R.<x,y,z> = GF(2)[]
       sage: X = ProjectivePlaneCurve((x+y)^2*y + z^3)
       sage: m, cone, back = X._local_initial_form([1, 1, 0])
@@ -675,7 +674,6 @@ class ProjectivePlaneCurve:
 
     EXAMPLES::
 
-      sage: from semistable_model.curves.plane_curves import ProjectivePlaneCurve
       sage: R.<x,y,z> = GF(2)[]
       sage: X = ProjectivePlaneCurve(x^2*z^4 + y^5*z + x^6)
       sage: [g(0,0,1) for g in X._hasse_derivatives(2) if g(0,0,1)]
@@ -769,6 +767,7 @@ class ProjectivePlaneCurve:
       if Y.degree() == 1 and m > self.degree() / 3:
         return ProjectiveFlag(self.base_ring(), None, Y)
 
+    # Check points of multiplicity > d/3.
     candidates = (self._filtered_singular_points if use_hasse and self.degree() >= 6
                   else self._reduced_singular_points)
     for P in candidates:
@@ -1985,7 +1984,6 @@ class ProjectiveFlag:
 
     EXAMPLES::
 
-      sage: from semistable_model.curves.plane_curves import ProjectiveFlag, ProjectivePlaneCurve
       sage: R.<x,y,z> = QQ[]
       sage: flag = ProjectiveFlag(QQ, [0,0,1], x)
       sage: flag.is_unstable(ProjectivePlaneCurve(x^3 + y^2*z))
