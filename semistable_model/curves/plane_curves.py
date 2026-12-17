@@ -603,10 +603,141 @@ class ProjectivePlaneCurve:
     return None
 
 
-  def instability(self):
+  def _local_initial_form(self, P):
+    r"""
+    Return the multiplicity, binary initial form and substitution back
+    into projective coordinates at the rational point `P`.
+
+    On the chart `x_j=1`, translate the two remaining coordinates to
+    put `P` at the origin. The order of vanishing is the least degree
+    with a nonzero homogeneous part, and that part defines the tangent
+    cone. Substituting `x_i-P_i x_j` for each local variable embeds its
+    lines back in the plane (after normalizing `P_j=1`).
+
+    The expansion is shared within one visit to a point. Only the
+    candidate list and curve factorization are cached across searches,
+    so large translated polynomials are not retained on the curve.
+
+    EXAMPLES::
+
+      sage: R.<x,y,z> = GF(2)[]
+      sage: X = ProjectivePlaneCurve((x+y)^2*y + z^3)
+      sage: m, cone, back = X._local_initial_form([1, 1, 0])
+      sage: m, cone, cone(*back)
+      (2, x^2, x^2 + y^2)
+    """
+    R = self.polynomial_ring
+    j, point = _normalize_by_last_nonzero_entry([self.base_ring()(c) for c in P])
+    u, v = [i for i in range(3) if i != j]
+    x = R.gens()
+    args = list(x)
+    args[j] = R.one()
+    args[u], args[v] = x[u] + point[u], x[v] + point[v]
+    parts = self.defining_polynomial()(*args).homogeneous_components()
+    m = min(parts)
+    args[j] = x[j]
+    args[u], args[v] = x[u] - point[u]*x[j], x[v] - point[v]*x[j]
+    return m, parts[m], args
+
+
+  def _dominant_tangent(self, cone, back):
+    r"""
+    Return the embedded tangent of multiplicity strictly greater than
+    half the cone degree, or `None`. A squarefree block of exponent
+    `e` and degree `r` contributes `er` to the degree. Thus a qualifying
+    block must itself be linear and there can be at most one.
+    """
+    if self.base_ring() == QQ or self.base_ring().is_finite():
+      try:
+        from sage.libs.singular.function_factory import singular_function
+        factors, powers = singular_function('sqrfree')(cone)
+        blocks = zip(factors, powers)
+      except (ImportError, NotImplementedError, TypeError):
+        blocks = cone.factor()
+    else:
+      blocks = cone.factor()
+    for factor, exponent in blocks:
+      if factor.degree() == 1 and 2*exponent > cone.degree():
+        return factor(*back)
+    return None
+
+
+  def _hasse_derivatives(self, order):
+    r"""
+    Yield all nonzero Hasse derivatives of positive total order at
+    most ``order``, including mixed derivatives.
+
+    The coefficient of `T^\alpha` in `F(X+T)` is obtained by multiplying
+    each monomial by the product of the three integer binomial
+    coefficients and subtracting `\alpha` from its exponent vector.
+    No factorial is divided out in the base field.
+
+    EXAMPLES::
+
+      sage: R.<x,y,z> = GF(2)[]
+      sage: X = ProjectivePlaneCurve(x^2*z^4 + y^5*z + x^6)
+      sage: [g(0,0,1) for g in X._hasse_derivatives(2) if g(0,0,1)]
+      [1]
+      sage: X.instability() is not None
+      True
+      sage: X._filtered_singular_points
+      [(1 : 0 : 1)]
+      sage: X.instability(use_hasse=False) is not None
+      True
+      sage: len(X._reduced_singular_points)
+      2
+    """
+    from math import comb
+    terms = self.defining_polynomial().dict()
+    for n in range(1, order + 1):
+      for i in range(n + 1):
+        for j in range(n - i + 1):
+          k = n - i - j
+          derivative = self.polynomial_ring({
+            (a-i, b-j, c-k): value * comb(a, i) * comb(b, j) * comb(c, k)
+            for (a, b, c), value in terms.items() if a >= i and b >= j and c >= k
+          })
+          if derivative:
+            yield derivative
+
+
+  @cached_property
+  def _filtered_singular_points(self):
+    r"""
+    Filter the reduced singular locus before enumerating rational points.
+
+    At a point of the reduced curve the constant Taylor coefficient
+    vanishes. Multiplicity greater than `r=\lfloor d/3\rfloor` is then
+    equivalent to vanishing of the Hasse derivatives through order `r`
+    of the *original* equation, including component multiplicities.
+    Indeed, on a chart with nonzero coordinate the homogeneous equation
+    differs from the affine one by a unit, so their local orders agree.
+    This criterion works in every characteristic.
+
+    Cache the resulting list separately so an unfiltered search still
+    sees every reduced singular point. If the backend lacks a required
+    operation, the ordinary search checks multiplicities point by point.
+    """
+    reduced = self.reduced_subscheme().defining_polynomial()
+    try:
+      equations = [reduced, *reduced.gradient(),
+                   *self._hasse_derivatives(int(self.degree()) // 3)]
+      return self.projective_plane.subscheme(equations).rational_points()
+    except (NotImplementedError, AttributeError, TypeError, ImportError):
+      return self._reduced_singular_points
+
+
+  def instability(self, *, use_hasse=True):
     r"""
     Return an instability of `self` or `None` if `self` is
     semistable.
+
+    Set ``use_hasse=False`` to search all rational singular points of
+    the reduced curve. By default, in degree at least six we first
+    impose the Hasse derivative equations when supported. Below degree
+    six every reduced singular point already has multiplicity greater
+    than `d/3`. Both paths retain the complete factorization of the
+    defining polynomial and the same strict multiplicity tests.
 
     EXAMPLES::
       sage: R.<x0,x1,x2> = QQ[]
@@ -636,20 +767,19 @@ class ProjectivePlaneCurve:
       if Y.degree() == 1 and m > self.degree() / 3:
         return ProjectiveFlag(self.base_ring(), None, Y)
 
-    # Search for a point of multiplicity > 2d/3 or a point
-    # of multiplicity d/3 < m <= 2d/3 and a line in the
-    # tangent cone of multiplicity >= m/2.
-    X_red_sing = self._reduced_singular_points
-    for P in X_red_sing:
-      m = self.multiplicity(P)
-      if m > 2 * self.degree() / 3:
+    # Check points of multiplicity > d/3.
+    candidates = (self._filtered_singular_points if use_hasse and self.degree() >= 6
+                  else self._reduced_singular_points)
+    for P in candidates:
+      m, cone, back = self._local_initial_form(P)
+      if 3*m > 2*self.degree():
         return ProjectiveFlag(self.base_ring(), P, None)
-      elif m > self.degree() / 3:
-        for L, L_mult in PPC_TangentCone(self, P).embedded_lines():
-          if L_mult > m / 2:
-            P_on_L_flag = ProjectiveFlag(self.base_ring(), P, L)
-            if P_on_L_flag.is_unstable(self):
-              return P_on_L_flag
+      if 3*m > self.degree():
+        L = self._dominant_tangent(cone, back)
+        if L is not None:
+          flag = ProjectiveFlag(self.base_ring(), P, L)
+          if flag.is_unstable(self):
+            return flag
 
     return None
 
@@ -1835,36 +1965,35 @@ class ProjectiveFlag:
     INPUT:
     - ``projective_plane_curve`` -- a projective plane curve.
 
-    MATHEMATICAL INTERPRETATION:
-    First, let
-      K = self.base_ring,
-      T = self.flag_transformation(),
-      F = self.proj_plane_curve.defining_polynomial().
-    Furthermore, let
-      (x0, x1, x2) = self.proj_plane_curve.standard_basis()
-    and
-      G = F((x0,x1,x2)*T),
-    i.e.
-      G = _apply_matrix(T, F).
-    For a multi index set I subset NN^3 we can write
-      G = sum_{i in I} a_i x0^i0 * x1^i1 * x2^i2
-    with a_i != 0 for all i in I. Note that with respect to the new
-    basis (x0,x1,x2)*T the flag (self.point, self.line) is given by
-    (e_j, x_i). Thus, it yields an instability, if there exists a
-    balanced weight vector
-      (w0, w1, w2) in QQ^3, i.e. w0 + w1 + w2 = 0,
-    such that
-      i0*w0 + i1*w1 + i2*w2 > 0
-    for all i in I. 
-    REMARK. Any nonzero multiple of a balanced weight vector is again
-    a balanced weight vector. Thus, it suffices to consider
-      (w0, w1, w2) in QQ^3
-    wtih
-      -1 <= w0, w1, w2 <= 1.
-    Thus, we only have to maximize the function
-      min(i0*w0 + i1*w1 + i2*w2 : i in I)
-    under the constraints -1 <= w0, w1, w2 <= 1 and to check whether
-    the maximum is > 0 or not.
+    ALGORITHM:
+
+    Let `G = F((x_0,x_1,x_2)T)` for the defining polynomial `F` and
+    `T` returned by :meth:`base_change_matrix`. We seek balanced rational
+    weights `(u,v,-u-v)` giving every monomial of `G` strictly positive
+    weight. For exponents `(i,j,k)` the inequality is
+    `(i-k)u + (j-k)v > 0`. Positive rescaling preserves all inequalities,
+    so bounds on the weights, such as `[-1,1]`, do not affect feasibility.
+
+    Write `(A,B)` for the first coefficient pair. If it vanishes, strict
+    positivity is impossible. Otherwise every feasible vector can be
+    rescaled to satisfy `Au+Bv=A^2+B^2`. This line is parametrized by
+    `(u,v)=(A,B)+t(-B,A)`. Each remaining inequality becomes `c+st>0`,
+    giving an open lower or upper bound on `t` when `s` is nonzero.
+    A nonempty open interval always contains a rational number. We compare
+    bounds by integer cross multiplication and reject coincident endpoints.
+
+    EXAMPLES::
+
+      sage: R.<x,y,z> = QQ[]
+      sage: flag = ProjectiveFlag(QQ, [0,0,1], x)
+      sage: flag.is_unstable(ProjectivePlaneCurve(x^3 + y^2*z))
+      True
+      sage: flag.is_unstable(ProjectivePlaneCurve(x*y*z))
+      False
+      sage: flag.is_unstable(ProjectivePlaneCurve(x^2*y + y*z^2))
+      False
+      sage: flag.is_unstable(ProjectivePlaneCurve(x^3 + y^3 + z^3))
+      False
     """
 
     if not isinstance(projective_plane_curve, ProjectivePlaneCurve):
@@ -1874,27 +2003,31 @@ class ProjectiveFlag:
     F = projective_plane_curve.defining_polynomial()
     G = _apply_matrix(T, F)
 
-    MILP = MixedIntegerLinearProgram(solver='PPL')
+    support = iter(G.dict())
+    i, j, k = next(support)
+    A, B = int(i - k), int(j - k)
+    if A == B == 0:
+      return False
 
-    v = MILP.new_variable()
-    t = v['minimum']
-    w0 = v['w0']
-    w1 = v['w1']
-    w2 = v['w2']
+    # Denominator zero represents an unbounded end. Finite denominators
+    # are positive, so cross multiplication preserves the inequality.
+    lower_num, lower_den = -1, 0
+    upper_num, upper_den = 1, 0
+    for i, j, k in support:
+      a, b = int(i - k), int(j - k)
+      c, s = a*A + b*B, b*A - a*B
+      if s > 0:
+        if -c*lower_den > lower_num*s:
+          lower_num, lower_den = -c, s
+      elif s < 0:
+        if c*upper_den < upper_num*(-s):
+          upper_num, upper_den = c, -s
+      elif c <= 0:
+        return False
 
-    MILP.set_objective(t)
-    MILP.add_constraint(-1 <= w0 <= 1)
-    MILP.add_constraint(-1 <= w1 <= 1)
-    MILP.add_constraint(-1 <= w2 <= 1)
-    MILP.add_constraint(w0 + w1 + w2 == 0)
-
-    for i in G.dict():
-      MILP.add_constraint(t <= i[0] * w0 + i[1] * w1 + i[2] * w2)
-
-    MILP.solve()
-    values = MILP.get_values(v)
-
-    return values['minimum'] > 0
+      if lower_den and upper_den and lower_num*upper_den >= upper_num*lower_den:
+        return False
+    return True
 
 
   def is_semiunstable(self, projective_plane_curve):
