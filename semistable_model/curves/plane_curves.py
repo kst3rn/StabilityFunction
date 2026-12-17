@@ -1901,7 +1901,7 @@ class ProjectiveFlag:
     r"""
     Return `True` or `False` depending on whether the base
     change matrix `self.base_change_matrix()` gives rise to
-    an semiinstability of `projective_plane_curve`.
+    a semiinstability of `projective_plane_curve`.
 
     INPUT:
     - ``projective_plane_curve`` -- a projective plane curve.
@@ -1921,20 +1921,24 @@ class ProjectiveFlag:
       G = sum_{i in I} a_i x0^i0 * x1^i1 * x2^i2
     with a_i != 0 for all i in I. Note that with respect to the new
     basis (x0,x1,x2)*T the flag (self.point, self.line) is given by
-    (e_j, x_i). Thus, it yields an semiinstability, if there exists a
-    balanced weight vector
-      (w0, w1, w2) in QQ^3, i.e. w0 + w1 + w2 = 0 and w != (0,0,0),
-    such that
-      min(i0*w0 + i1*w1 + i2*w2 : i in I) = 0.
-    REMARK. Any nonzero multiple of a balanced weight vector is again
-    a balanced weight vector. Thus, it suffices to consider
-      (w0, w1, w2) in QQ^3
-    wtih
-      ||w||_1 = 1.
-    Thus, we only have to maximize the function
-      min(i0*w0 + i1*w1 + i2*w2 : i in I)
-    on the boundary of the cube [-1, 1]^3 and to check whether the
-    maximum is 0 or not.
+    (e_j, x_i).
+    A nonzero rational weight with w0 + w1 + w2 = 0 can be scaled
+    so that its largest absolute coordinate is 1. Return True exactly
+    when some such weight makes every monomial weight nonnegative,
+    but none makes every monomial weight strictly positive.
+
+    EXAMPLES::
+
+      sage: R.<x,y,z> = QQ[]
+      sage: flag = ProjectiveFlag(QQ, [0,0,1], x)
+      sage: flag.is_semiunstable(ProjectivePlaneCurve(x*y*z))
+      True
+      sage: flag.is_semiunstable(ProjectivePlaneCurve(x^3 + y^3 + z^3))
+      False
+      sage: flag.is_semiunstable(ProjectivePlaneCurve(x^3))
+      False
+      sage: flag.is_semiunstable(ProjectivePlaneCurve(x^2*y + y*z^2))
+      True
     """
 
     if not isinstance(projective_plane_curve, ProjectivePlaneCurve):
@@ -1944,31 +1948,33 @@ class ProjectiveFlag:
     F = projective_plane_curve.defining_polynomial()
     G = _apply_matrix(T, F)
 
+    support = G.dict()
     maximum_is_zero = False
-    # positive faces
-    for position in range(3):
-      for plus_minus in [Integer(-1), Integer(1)]:
-        MILP = MixedIntegerLinearProgram(solver='PPL')
-        v = MILP.new_variable()
-        t = v['minimum']
-        MILP.set_objective(t)
-        # Conditions to be on
-        # {1}x[-1,1]^2, [-1,1]x{1}x[-1,1], [-1,1]^2x{1},
-        # {-1}x[-1,1]^2, [-1,1]x{-1}x[-1,1], [-1,1]^2x{-1}
-        for i in range(3):
-          if i == position:
-            MILP.add_constraint(v[i] == plus_minus)
-          MILP.add_constraint(-1 <= v[i] <= 1)
-        # Condition to be in the zero space
-        MILP.add_constraint(sum(v[i] for i in range(3)) == 0)
-        # All linear functions are bounded by minimum.
-        for exponent in G.exponents():
-          lin_func = sum(Integer(i_j) * v[j] for j, i_j in enumerate(exponent))
-          MILP.add_constraint(t <= lin_func)
-        max_value = MILP.solve()
-        if max_value > 0:
-          return False
-        elif max_value == 0:
+    # In coordinate order (i,j,k), each face has balanced weights
+    # sign * (1, -t, t-1) for 0 <= t <= 1.
+    for i, j, k in ((0,1,2), (1,2,0), (2,0,1)):
+      for sign in (-1, 1):
+        lower, upper = 0, 1
+        constant_zero = False
+        for exponent in support:
+          # Intersect with offset + slope*t >= 0.
+          offset = sign * (exponent[i] - exponent[k])
+          slope = sign * (exponent[k] - exponent[j])
+          if slope > 0:
+            lower = max(lower, QQ(-offset) / slope)
+          elif slope < 0:
+            upper = min(upper, QQ(-offset) / slope)
+          elif offset < 0:
+            break
+          elif offset == 0:
+            constant_zero = True
+          if lower > upper:
+            break
+        else:
+          # An interior point satisfies every nonconstant inequality
+          # strictly. A singleton interval forces equality.
+          if lower < upper and not constant_zero:
+            return False
           maximum_is_zero = True
 
     return maximum_is_zero
