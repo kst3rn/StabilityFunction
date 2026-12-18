@@ -27,6 +27,87 @@ from sage.all import *
 from semistable_model.finite_schemes import FiniteScheme
 from semistable_model.geometry_utils import _apply_matrix, _ult_line_transformation, _uut_line_transformation, _integral_line_transformation, _ult_plane_transformation, _uut_plane_transformation, _integral_plane_transformation, _ult_flag_transformation, _uut_flag_transformation, _integral_flag_transformation, _move_point_and_line_to_001_and_x0, _normalize_by_last_nonzero_entry
 
+
+def _ordered_weight(support, d):
+  r"""
+  Test for a positive ratio a/b satisfying all ordered weight inequalities.
+  The weights are a(2,-1,-1) + b(1,1,-2). A positive singleton counts.
+  """
+  lower, upper = QQ.zero(), None
+  for i, j, k in support:
+    A, B = 3*i-d, d-3*k
+    if A > 0:
+      lower = max(lower, QQ(-B)/A)
+    elif A < 0:
+      bound = QQ(-B)/A
+      upper = bound if upper is None else min(upper, bound)
+    elif B < 0:
+      return False
+    if upper is not None and (upper <= 0 or upper < lower):
+      return False
+  return True
+
+
+def _fresh_name(name, taken):
+  # Singular may silently miscompute with a variable named like a parameter.
+  while name in taken:
+    name += '0'
+  return name
+
+
+def _small_roots(f, limit, names):
+  r"""
+  Yield one root per orbit of degree at most limit, with its relative degree.
+  """
+  if not f:
+    raise ArithmeticError("unexpected positive-dimensional singular fiber")
+  K = f.base_ring()
+  if limit == 1:
+    for root in f.roots(multiplicities=False):
+      yield root, 1
+  else:
+    for h, _ in f.factor():
+      if h.degree() == 1:
+        yield -h[0]/h[1], 1
+      elif h.degree() == 2:
+        name = _fresh_name('root', names + K.variable_names())
+        yield K.extension(h.monic(), name).gen(), 2
+
+
+def _small_points(equations, limit):
+  r"""
+  Solve a finite projective scheme on three disjoint strata.
+  """
+  K = equations[0].base_ring()
+  names = equations[0].parent().variable_names()
+  # Distinct names also avoid expensive coercions to the ternary ring.
+  taken = names + K.variable_names()
+  R = PolynomialRing(K, (_fresh_name('v', taken), _fresh_name('u', taken)), order='lex')
+  t = _fresh_name('t', taken)
+  y, x = R.gens()
+  affine = [g(x,y,1) for g in equations]
+  basis = R.ideal(affine).groebner_basis()
+  # Lex eliminates y. Specialize the original generators so repeated
+  # roots and several points with the same x need no special treatment.
+  elimination = next((g for g in basis if g.degree(y) <= 0), None)
+  if not elimination:
+    raise ArithmeticError("expected a finite affine singular scheme")
+  if not elimination.is_constant():
+    for a, n in _small_roots(elimination.univariate_polynomial(), limit, names):
+      T = PolynomialRing(a.parent(), t)
+      fiber = gcd([T(g(a,T.gen(),1)) for g in equations])
+      for b, _ in _small_roots(fiber, limit//n, names):
+        E = b.parent()
+        yield [E(a), b, E.one()]
+
+  T = PolynomialRing(K, t)
+  infinity = gcd([T(g(T.gen(),1,0)) for g in equations])
+  for a, _ in _small_roots(infinity, limit, names):
+    yield [a, a.parent().one(), a.parent().zero()]
+  if all(not g(1,0,0) for g in equations):
+    yield [K.one(), K.zero(), K.zero()]
+
+
 class ProjectivePlaneCurve:
   r"""
   Construct a projective plane curve to the following conditions.
@@ -56,7 +137,13 @@ class ProjectivePlaneCurve:
     self.polynomial_ring = polynomial.parent()
     self._base_ring = polynomial.base_ring()
     self.projective_plane = ProjectiveSpace(self.polynomial_ring)
-    self.plane_curve = self.projective_plane.curve(polynomial)
+    K = self._base_ring
+    if self._degree > 0 and K != QQ and K in NumberFields() and not K.is_absolute():
+      # The Sage factory attempts unsupported relative factorization.
+      from sage.schemes.curves.projective_curve import ProjectivePlaneCurve_field
+      self.plane_curve = ProjectivePlaneCurve_field(self.projective_plane, polynomial)
+    else:
+      self.plane_curve = self.projective_plane.curve(polynomial)
     self._standard_basis = self.polynomial_ring.gens()
 
 
@@ -469,10 +556,14 @@ class ProjectivePlaneCurve:
 
   def is_git_stable(self):
     r"""
-    Return `True` if `self` is stable and `False` otherwise.
+    Test geometric GIT stability over a finite field, QQ or a number field.
+
+    Both unstable and strictly semistable curves return `False`, even when
+    no witness flag is defined over the base field.
 
     EXAMPLES::
-    A smooth curve is stable.
+    A smooth curve of degree at least three is stable.
+      sage: from semistable_model.curves.plane_curves import ProjectivePlaneCurve
       sage: R.<x0,x1,x2> = QQ[]
       sage: f = x0^4 + x1^4 + x2^4
       sage: X = ProjectivePlaneCurve(f)
@@ -499,45 +590,107 @@ class ProjectivePlaneCurve:
       sage: X = ProjectivePlaneCurve(f)
       sage: X.is_git_stable()
       False
+
+    Smooth conics and a quartic with conjugate witness points::
+
+      sage: R.<x,y,z> = GF(2)[]
+      sage: ProjectivePlaneCurve(x*y+z^2).is_git_stable()
+      False
+      sage: ProjectivePlaneCurve((x*y+z^2)*(x^2+x*y+y^2)).is_git_stable()
+      False
     """
 
-    if self.is_smooth():
-      return True
+    # Smoothness avoids extension arithmetic over finite fields. On dense
+    # rational forms a separate Jacobian test can dominate elimination.
+    K = self.base_ring()
+    sparse_rational = K == QQ and self.defining_polynomial().number_of_terms() <= 4
+    if self.degree() > 3 and (K.is_finite() or sparse_rational):
+      if self.is_smooth():
+        return True
+    return self._geometric_stability(True)
 
-    if not self.is_git_semistable():
+
+  def _geometric_stability(self, use_hasse):
+    d, K = self.degree(), self.base_ring()
+    if d <= 0:
+      raise ValueError("expected a nonzero form of positive degree")
+    if d <= 2:
       return False
+    if not K.is_finite() and K not in NumberFields():
+      raise NotImplementedError("expected a finite field, QQ or a number field")
+    F = self.defining_polynomial()
+    names = self.polynomial_ring.variable_names()
+    if not K.is_finite() and K != QQ and not K.is_absolute():
+      A = K.absolute_field(_fresh_name('absolute', names + K.variable_names()))
+      G = F.map_coefficients(A.structure()[1], A)
+      return ProjectivePlaneCurve(G)._geometric_stability(use_hasse)
 
-    # X_red is a conic.
-    if self.degree() % 2 == 0:
-      G, m = self._decompose[0]
-      if m == self.degree() / 2 and G.degree() == 2:
+    # Over a perfect field a reduced K-factor stays geometrically reduced.
+    # A heavy factor has degree at most three. In degree three it accounts
+    # for the entire form and a singular cubic has a double point.
+    for H, e in self._decompose:
+      if 3*e < d:
+        continue
+      if H.degree() == 1:
+        return False
+      if H.degree() == 3:
+        return ProjectivePlaneCurve(H).is_smooth()
+      if 2*e == d or not ProjectivePlaneCurve(H).is_smooth():
         return False
 
-    # Base change to the field where at least one
-    # semiinstability becomes rational.
-    L = self.stability_field()
-    X_L = self.base_change(L)
+    # Only witness points have degree <= 2. See documentation/git_stability.md
+    # for the common-basis argument and exclusion of smooth support points.
+    reduced = prod(H for H, _ in self._decompose)
+    equations = self._singular_equations(reduced, use_hasse)
+    if K.is_finite():
+      E = GF(K.order()**2, _fresh_name('quadratic', names))
+      embedding = K.an_embedding(E)
+      G = F.map_coefficients(embedding, E)
+      equations = [g.map_coefficients(embedding, E) for g in equations]
+      return not any(self._witness_at(P, G) for P in _small_points(equations, 1))
 
-    # Search for a line of multiplicity d/3.
-    if X_L.degree() % 3 == 0:
-      for Y, m in X_L._decompose:
-        if Y.degree() == 1 and m == X_L.degree() / 3:
-          return False
-
-    # Search for a point of multiplicity 2d/3 or a point
-    # of multiplicity d/3 < m <= 2d/3 and a line in the
-    # tangent cone of multiplicity >= m/2.
-    for P in X_L._reduced_singular_points:
-      m = X_L.multiplicity(P)
-      if m == 2 * X_L.degree() / 3:
+    for P in _small_points(equations, 2):
+      E = P[0].parent()
+      if E == K:
+        G = F
+      elif E.is_absolute():
+        G = F.map_coefficients(E.coerce_map_from(K), E)
+      else:
+        A = E.absolute_field(_fresh_name('absolute', names + E.variable_names()))
+        embed = A.structure()[1]
+        P = [embed(c) for c in P]
+        G = F.map_coefficients(embed * E.coerce_map_from(K), A)
+      if self._witness_at(P, G):
         return False
-      elif m > X_L.degree() / 3:
-        for L, L_mult in PPC_TangentCone(X_L, P).embedded_lines():
-          if L_mult >= m / 2:
-            if ProjectiveFlag(X_L.base_ring(), P, L).is_semiunstable(X_L):
-              return False
-
     return True
+
+
+  def _singular_equations(self, reduced, use_hasse):
+    equations = [reduced, *reduced.gradient()]
+    if use_hasse and self.degree() >= 6:
+      equations.extend(self._hasse_derivatives(int(self.degree()) // 3))
+    return equations
+
+
+  def _witness_at(self, P, F):
+    r"""
+    Use F over the residue field without constructing and factoring a new curve.
+    """
+    d = self.degree()
+    m, cone, back = self._local_initial_form(P, F)
+    if 3*m >= 2*d:
+      return True
+    if 3*m <= d:
+      return False
+    # The initial term with least x0 exponent r forces
+    # a(3r-d) >= b(2d-3m) > 0. Thus r > d/3 > m/2 and
+    # the unique possible tangent descends to the perfect residue field.
+    L = self._dominant_tangent(cone, back)
+    if L is None:
+      return False
+    T = ProjectiveFlag(F.base_ring(), P, L).move_to_e2_x0()
+    G = _apply_matrix(T, F)
+    return _ordered_weight(G.exponents(), d)
 
 
   def rational_semiinstability(self):
@@ -603,7 +756,7 @@ class ProjectivePlaneCurve:
     return None
 
 
-  def _local_initial_form(self, P):
+  def _local_initial_form(self, P, F=None):
     r"""
     Return the multiplicity, binary initial form and substitution back
     into projective coordinates at the rational point `P`.
@@ -626,14 +779,16 @@ class ProjectivePlaneCurve:
       sage: m, cone, cone(*back)
       (2, x^2, x^2 + y^2)
     """
-    R = self.polynomial_ring
-    j, point = _normalize_by_last_nonzero_entry([self.base_ring()(c) for c in P])
+    if F is None:
+      F = self.defining_polynomial()
+    R = F.parent()
+    j, point = _normalize_by_last_nonzero_entry([F.base_ring()(c) for c in P])
     u, v = [i for i in range(3) if i != j]
     x = R.gens()
     args = list(x)
     args[j] = R.one()
     args[u], args[v] = x[u] + point[u], x[v] + point[v]
-    parts = self.defining_polynomial()(*args).homogeneous_components()
+    parts = F(*args).homogeneous_components()
     m = min(parts)
     args[j] = x[j]
     args[u], args[v] = x[u] - point[u]*x[j], x[v] - point[v]*x[j]
@@ -647,7 +802,7 @@ class ProjectivePlaneCurve:
     `e` and degree `r` contributes `er` to the degree. Thus a qualifying
     block must itself be linear and there can be at most one.
     """
-    if self.base_ring() == QQ or self.base_ring().is_finite():
+    if cone.base_ring() == QQ or cone.base_ring().is_finite():
       try:
         from sage.libs.singular.function_factory import singular_function
         factors, powers = singular_function('sqrfree')(cone)
@@ -720,8 +875,7 @@ class ProjectivePlaneCurve:
     """
     reduced = self.reduced_subscheme().defining_polynomial()
     try:
-      equations = [reduced, *reduced.gradient(),
-                   *self._hasse_derivatives(int(self.degree()) // 3)]
+      equations = self._singular_equations(reduced, True)
       return self.projective_plane.subscheme(equations).rational_points()
     except (NotImplementedError, AttributeError, TypeError, ImportError):
       return self._reduced_singular_points
